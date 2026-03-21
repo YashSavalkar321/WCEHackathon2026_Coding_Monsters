@@ -3,7 +3,6 @@ GraphMind Backend — Global In-Memory Store (CQRS Read-Model)
 =============================================================
 USER_GRAPHS      : user_id → adjacency list (_UserGraph)
 USER_AUTOMATONS  : user_id → compiled ahocorasick.Automaton (or dict fallback)
-USER_VECTORS     : user_id → per-user embedding matrix (in vector_store.py)
 
 All mutations go through _STORE_LOCK (asyncio.Lock).
 The only Neo4j call: init_user_session() — called once per login.
@@ -66,7 +65,6 @@ class _UserGraph:
 
 _USER_GRAPHS:     Dict[str, _UserGraph] = {}
 _USER_AUTOMATONS: Dict[str, Any]         = {}
-_USER_MEMORY_VERSIONS: Dict[str, int]    = {}
 _STORE_LOCK = asyncio.Lock()
 
 
@@ -88,13 +86,11 @@ RETURN
   COALESCE(n.category, labels(n)[0], 'entity')    AS src_category,
   COALESCE(n.domain, 'General')                   AS src_domain,
   COALESCE(n.snippet, n.content, '')              AS src_snippet,
-  n.embedding                                     AS src_embedding,
   COALESCE(m.name, m.node_id, '')                 AS tgt_id,
   COALESCE(m.display_name, m.name, '')            AS tgt_display,
   COALESCE(m.category, labels(m)[0], 'entity')    AS tgt_category,
   COALESCE(m.domain, 'General')                   AS tgt_domain,
   COALESCE(m.snippet, m.content, '')              AS tgt_snippet,
-  m.embedding                                     AS tgt_embedding,
   type(r)                                         AS rel_type,
   COALESCE(r.reason, '')                          AS rel_reason,
   COALESCE(r.weight, 1.0)                         AS rel_weight,
@@ -102,14 +98,8 @@ RETURN
 """
 
 
-def _build_graph(records: List[dict]) -> Tuple[_UserGraph, Dict[str, list]]:
-    """Build adjacency graph + collect embeddings from Neo4j records.
-
-    Returns (graph, embeddings_dict) where embeddings_dict maps
-    node_id → embedding list (may be None for nodes without embeddings).
-    """
+def _build_graph(records: List[dict]) -> _UserGraph:
     g = _UserGraph()
-    embeddings: Dict[str, list] = {}
     for row in records:
         src = (row.get("src_id") or "").strip().lower()
         if not src:
@@ -121,9 +111,6 @@ def _build_graph(records: List[dict]) -> Tuple[_UserGraph, Dict[str, list]]:
                 domain   = row.get("src_domain") or "General",
                 snippet  = row.get("src_snippet") or "",
             )
-            src_emb = row.get("src_embedding")
-            if src_emb:
-                embeddings[src] = src_emb
         tgt = (row.get("tgt_id") or "").strip().lower()
         if not tgt:
             continue
@@ -134,16 +121,13 @@ def _build_graph(records: List[dict]) -> Tuple[_UserGraph, Dict[str, list]]:
                 domain   = row.get("tgt_domain") or "General",
                 snippet  = row.get("tgt_snippet") or "",
             )
-            tgt_emb = row.get("tgt_embedding")
-            if tgt_emb:
-                embeddings[tgt] = tgt_emb
         g.add_edge(src, tgt,
             relation       = row.get("rel_type") or "RELATED_TO",
             reason         = row.get("rel_reason") or "",
             weight         = float(row.get("rel_weight") or 1.0),
             is_directional = bool(row.get("rel_dir", True)),
         )
-    return g, embeddings
+    return g
 
 
 def _build_automaton(graph: _UserGraph) -> Any:
@@ -156,8 +140,7 @@ def _build_automaton(graph: _UserGraph) -> Any:
                 A.add_word(display, node_id)
         if len(A):
             A.make_automaton()
-            return A
-        return None  # No words → scan_query will return []
+        return A
     else:
         mapping: Dict[str, str] = {}
         for node_id, props in graph.nodes.items():
@@ -175,31 +158,21 @@ def _build_automaton(graph: _UserGraph) -> Any:
 async def init_user_session(user_id: str, driver: Any) -> Tuple[int, int, float]:
     """
     Load user's full graph from Neo4j into RAM once.
-    Also loads/backfills vector embeddings for hybrid retrieval.
     Returns (node_count, automaton_keys_approx, elapsed_ms).
     """
-    from backend.vector_store import load_user_vectors
-
     t0 = time.perf_counter()
 
     def _fetch() -> List[dict]:
         with driver.session() as session:
             return [r.data() for r in session.run(_LOAD_CYPHER, {"user_id": user_id})]
 
-    records   = await asyncio.to_thread(_fetch)
-    graph, neo4j_embeddings = _build_graph(records)
+    records  = await asyncio.to_thread(_fetch)
+    graph    = _build_graph(records)
     automaton = _build_automaton(graph)
 
     async with _STORE_LOCK:
         _USER_GRAPHS[user_id]     = graph
         _USER_AUTOMATONS[user_id] = automaton
-        _USER_MEMORY_VERSIONS[user_id] = max(
-            _USER_MEMORY_VERSIONS.get(user_id, 0),
-            int(time.time() * 1000),
-        )
-
-    # Load vector index (backfills missing embeddings asynchronously)
-    await load_user_vectors(user_id, graph.nodes, neo4j_embeddings, driver)
 
     elapsed = (time.perf_counter() - t0) * 1_000
     logger.info("Session init: user=%s nodes=%d time=%.1fms", user_id, len(graph), elapsed)
@@ -300,34 +273,20 @@ def assemble_context(nodes: List[dict], edges: List[dict]) -> str:
 
 async def update_user_graph(user_id: str, new_nodes: List[dict],
                              new_edges: List[dict]) -> None:
-    """Incrementally patch the RAM graph + recompile automaton + update vectors."""
-    from backend.vector_store import update_user_vectors
-
+    """Incrementally patch the RAM graph + recompile automaton under the lock."""
     async with _STORE_LOCK:
         graph = _USER_GRAPHS.get(user_id)
         if graph is None:
             return
         for n in new_nodes:
             nid = (n.get("node_id") or n.get("name") or "").lower()
-            if not nid:
-                continue
-            if nid not in graph.nodes:
+            if nid and nid not in graph.nodes:
                 graph.add_node(nid,
                     display  = n.get("display") or n.get("name") or nid,
                     category = n.get("category") or "entity",
                     domain   = n.get("domain") or "General",
                     snippet  = n.get("snippet") or "",
                 )
-            else:
-                props = graph.nodes[nid]
-                if n.get("display"):
-                    props["display"] = n["display"]
-                if n.get("category"):
-                    props["category"] = n["category"]
-                if n.get("domain"):
-                    props["domain"] = n["domain"]
-                if n.get("snippet"):
-                    props["snippet"] = n["snippet"]
         for e in new_edges:
             src = (e.get("source") or "").lower()
             tgt = (e.get("target") or "").lower()
@@ -339,11 +298,6 @@ async def update_user_graph(user_id: str, new_nodes: List[dict],
                     is_directional = bool(e.get("is_directional", True)),
                 )
         _USER_AUTOMATONS[user_id] = _build_automaton(graph)
-        _USER_MEMORY_VERSIONS[user_id] = int(time.time() * 1000)
-
-    # Update vector index with new nodes (outside lock — vector_store has its own)
-    if new_nodes:
-        await update_user_vectors(user_id, new_nodes)
 
 
 def get_graph_stats(user_id: str) -> dict:
@@ -357,19 +311,6 @@ def get_graph_stats(user_id: str) -> dict:
     }
 
 
-def touch_user_memory_version(user_id: str) -> int:
-    version = int(time.time() * 1000)
-    _USER_MEMORY_VERSIONS[user_id] = version
-    return version
-
-
-def get_user_memory_version(user_id: str) -> int:
-    return _USER_MEMORY_VERSIONS.get(user_id, 0)
-
-
 def drop_user_session(user_id: str) -> None:
-    from backend.vector_store import drop_user_vectors
     _USER_GRAPHS.pop(user_id, None)
     _USER_AUTOMATONS.pop(user_id, None)
-    _USER_MEMORY_VERSIONS.pop(user_id, None)
-    drop_user_vectors(user_id)
