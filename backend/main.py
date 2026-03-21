@@ -15,6 +15,7 @@ import hashlib
 import logging
 import math
 import os
+import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -29,6 +30,7 @@ from fastapi.responses import StreamingResponse
 from fastapi import BackgroundTasks
 from backend.llm_service import generate_answer, generate_answer_stream, generate_learning_roadmap
 from backend.memory_ops import (
+    CATEGORY_KEYWORDS,
     get_user_graph,
     get_user_profile,
     ingest_to_graph,
@@ -39,11 +41,13 @@ from backend.memory_store import (
     bfs_subgraph,
     drop_user_session,
     get_graph_stats,
+    get_user_memory_version,
     init_user_session,
     scan_query,
     _USER_GRAPHS,
 )
 from backend.worker import extract_and_sync_graph
+from backend.vector_store import vector_search as _vector_search, warm_model as _warm_embedding_model
 from backend.models import (
     ChatRequest,
     ChatResponse,
@@ -76,6 +80,161 @@ logging.basicConfig(
     format="%(asctime)s │ %(name)-25s │ %(levelname)-7s │ %(message)s",
 )
 logger = logging.getLogger("graphmind.api")
+
+_MATCH_STOP_WORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "have", "your",
+    "about", "into", "what", "when", "where", "which", "their", "there",
+    "then", "than", "were", "been", "will", "would", "could", "should",
+    "them", "they", "you", "are", "was", "our", "out", "all", "any",
+    "can", "did", "does", "not", "but", "too", "very", "know", "remember",
+}
+
+
+def _match_tokens(text: str) -> set[str]:
+    return {
+        token for token in re.findall(r"[a-z0-9][a-z0-9+#.-]{2,}", (text or "").lower())
+        if token not in _MATCH_STOP_WORDS
+    }
+
+
+def _detect_query_domain(query_tokens: set[str]) -> str | None:
+    best_domain = None
+    best_score = 0
+    for domain, keywords in CATEGORY_KEYWORDS.items():
+        score = len(query_tokens & keywords)
+        if score > best_score:
+            best_domain = domain
+            best_score = score
+    return best_domain if best_score > 0 else None
+
+
+def _should_use_vector_search(query: str, graph_seed_ids: list[str]) -> bool:
+    query_tokens = _match_tokens(query)
+    if not query_tokens:
+        return False
+    if len(graph_seed_ids) >= 2:
+        return False
+    if len(query_tokens) == 1 and graph_seed_ids:
+        return False
+    return True
+
+
+def _is_citable_context_node(node: dict) -> bool:
+    category = (node.get("category") or "").lower()
+    return category not in {"category"} and bool((node.get("display") or "").strip())
+
+
+def _context_support_score(
+    query_tokens: set[str],
+    node: dict,
+    graph_seed_set: set[str],
+    vector_scores: dict[str, float],
+    query_domain: str | None,
+) -> float:
+    node_id = (node.get("node_id") or "").lower()
+    display = node.get("display") or node_id
+    snippet = node.get("snippet") or ""
+    haystack = f"{display} {snippet}".lower()
+    node_tokens = _match_tokens(haystack)
+    overlap = len(query_tokens & node_tokens)
+    score = 0.0
+
+    if node_id in graph_seed_set:
+        score += 3.0
+    score += vector_scores.get(node_id, 0.0) * 2.0
+    score += overlap * 0.8
+    if query_tokens and any(tok in haystack for tok in query_tokens):
+        score += 0.6
+
+    node_domain = (node.get("domain") or "").strip()
+    node_category = (node.get("category") or "").lower()
+    if query_domain:
+        if node_domain == query_domain:
+            score += 1.8
+        elif node_category == "category" and (display or "").strip().lower() == query_domain.lower():
+            score += 1.2
+        elif node_domain and node_domain != query_domain:
+            score -= 0.5
+
+    if _is_citable_context_node(node) and snippet:
+        score += 0.2
+
+    return score
+
+
+def _rank_context_nodes(
+    query: str,
+    nodes: list[dict],
+    graph_seed_ids: list[str],
+    vector_scores: dict[str, float],
+    broad_query: bool,
+    query_domain: str | None,
+    max_nodes: int = 16,
+) -> list[dict]:
+    if not nodes:
+        return []
+
+    query_tokens = _match_tokens(query)
+    graph_seed_set = {nid.lower() for nid in graph_seed_ids}
+    ranked = sorted(
+        nodes,
+        key=lambda node: _context_support_score(
+            query_tokens=query_tokens,
+            node=node,
+            graph_seed_set=graph_seed_set,
+            vector_scores=vector_scores,
+            query_domain=query_domain,
+        ),
+        reverse=True,
+    )
+    selected_limit = 12 if broad_query else max_nodes
+    selected = ranked[: min(selected_limit, len(ranked))]
+    if not selected and nodes:
+        selected = nodes[: min(8, len(nodes))]
+    return selected
+
+
+def _filter_context_edges(nodes: list[dict], edges: list[dict], max_edges: int = 24) -> list[dict]:
+    if not nodes or not edges:
+        return []
+    node_ids = {n["node_id"] for n in nodes}
+    selected = [e for e in edges if e.get("source") in node_ids and e.get("target") in node_ids]
+    return selected[:max_edges]
+
+
+def _filter_citations_for_answer(
+    answer: str,
+    citations: list[dict],
+    broad_query: bool = False,
+) -> list[dict]:
+    if broad_query or not citations:
+        return citations
+
+    answer_lower = (answer or "").lower()
+    if any(
+        phrase in answer_lower for phrase in (
+            "don't recall",
+            "do not recall",
+            "don't have specific",
+            "do not have specific",
+            "no specific details",
+            "no relevant memory",
+        )
+    ):
+        return []
+
+    graph_citations = [c for c in citations if c.get("title") != "Conversation History"]
+    history_citations = [c for c in citations if c.get("title") == "Conversation History"]
+
+    if graph_citations:
+        return graph_citations[:4]
+
+    if history_citations and any(
+        phrase in answer_lower for phrase in ("earlier", "previously", "before", "you mentioned", "you said")
+    ):
+        return history_citations[:4]
+
+    return []
 
 
 # ── Auth Utilities (password hashing + JWT) ──────────────────────
@@ -114,21 +273,206 @@ def _create_jwt(user_id: str, name: str) -> str:
 _user_store: dict = {}
 
 
+def _load_users_from_neo4j():
+    """Load all registered users from Neo4j into _user_store on startup."""
+    try:
+        db = get_db()
+        records = db.execute_query(
+            "MATCH (u:User) "
+            "WHERE u.email IS NOT NULL AND u.hashed_password IS NOT NULL "
+            "RETURN u.user_id AS user_id, u.name AS name, "
+            "       u.email AS email, u.hashed_password AS hashed_password"
+        )
+        for rec in records:
+            email = str(rec.get("email") or "").lower()
+            if not email:
+                continue
+            _user_store[email] = {
+                "user_id": rec["user_id"],
+                "name": rec["name"],
+                "email": email,
+                "hashed_password": rec["hashed_password"],
+            }
+        logger.info("Loaded %d users from Neo4j into memory", len(_user_store))
+    except Exception as exc:
+        logger.warning("Could not load users from Neo4j (non-fatal): %s", exc)
+
+
 # ── Lifespan ────────────────────────────────────────────────────
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Start/stop the Neo4j driver and set up DB constraints."""
+    """Start/stop the Neo4j driver, set up DB constraints, warm embedding model."""
     db = get_db()
     db.init_driver()
     db.setup_constraints()
     # Expose the raw Neo4j driver on app.state so background workers can use it
     app.state.neo4j_driver = db._driver
-    logger.info("GraphMind backend started ✓  (CQRS in-memory engine ready)")
+    # Load persisted users so login works across restarts
+    _load_users_from_neo4j()
+    # Eager-load embedding model for hybrid retrieval
+    _warm_embedding_model()
+    logger.info("GraphMind backend started ✓  (CQRS in-memory engine + hybrid retrieval ready)")
     yield
     db.close_driver()
     app.state.neo4j_driver = None
     logger.info("GraphMind backend stopped.")
+
+
+# ── Hybrid Retrieval Engine ────────────────────────────────────
+
+def _hybrid_retrieve(user_id: str, query: str) -> dict:
+    """
+    Hybrid retrieval: graph (Aho-Corasick) + vector (cosine) seeds → BFS → merge + re-rank.
+
+    Returns
+    -------
+    dict with keys:
+        context, retrieval_time_ms, memory_citations, entities_found,
+        broad_query, total_facts_scanned, facts_selected, source
+    """
+    import time as _time
+    t0 = _time.perf_counter()
+    query_tokens = _match_tokens(query)
+    query_domain = _detect_query_domain(query_tokens)
+
+    # ── 1. Parallel seed collection ── (both are pure CPU, < 3ms total)
+    graph_seed_ids = scan_query(user_id, query)  # Aho-Corasick exact match
+    vector_results = (
+        _vector_search(user_id, query, top_k=15)
+        if _should_use_vector_search(query, graph_seed_ids)
+        else []
+    )
+    vector_seed_ids = [nid for nid, _ in vector_results]
+    vector_scores   = {nid: score for nid, score in vector_results}
+
+    # ── 2. Determine retrieval path ──
+    has_graph  = len(graph_seed_ids) > 0
+    has_vector = len(vector_seed_ids) > 0
+
+    if not has_graph and not has_vector:
+        # Broad query — no seeds at all
+        broad_query = True
+        # Use full user subgraph (grab everything up to max_nodes)
+        graph = _USER_GRAPHS.get(user_id)
+        if graph and graph.nodes:
+            all_ids = list(graph.nodes.keys())[:80]
+            sub_nodes, sub_edges = bfs_subgraph(user_id, all_ids, max_hops=0, max_nodes=80)
+        else:
+            sub_nodes, sub_edges = [], []
+
+    elif has_graph and not has_vector:
+        # Graph-only path (current behaviour)
+        broad_query = False
+        sub_nodes, sub_edges = bfs_subgraph(user_id, graph_seed_ids, max_hops=2, max_nodes=80)
+
+    elif not has_graph and has_vector:
+        # Vector-only path (pure semantic) — use reduced hops to avoid pulling in unrelated neighbors
+        broad_query = False
+        sub_nodes, sub_edges = bfs_subgraph(user_id, vector_seed_ids, max_hops=1, max_nodes=40)
+
+    else:
+        # ── Full hybrid merge ──
+        broad_query = False
+
+        graph_set  = set(graph_seed_ids)
+        vector_set = set(vector_seed_ids)
+
+        # Weighted merge: graph=1.0, vector=0.6, overlap=1.6
+        merged_scores: Dict[str, float] = {}
+        for nid in graph_set:
+            merged_scores[nid] = merged_scores.get(nid, 0.0) + 1.0
+        for nid in vector_set:
+            vscore = vector_scores.get(nid, 0.5) * 0.6  # scale vector score
+            merged_scores[nid] = merged_scores.get(nid, 0.0) + vscore
+
+        # Sort by merged score descending, take top seeds
+        ranked_seeds = sorted(merged_scores.keys(),
+                              key=lambda x: merged_scores[x], reverse=True)[:30]
+
+        sub_nodes, sub_edges = bfs_subgraph(user_id, ranked_seeds, max_hops=2, max_nodes=80)
+
+    context_nodes = _rank_context_nodes(
+        query=query,
+        nodes=sub_nodes,
+        graph_seed_ids=graph_seed_ids,
+        vector_scores=vector_scores,
+        broad_query=broad_query,
+        query_domain=query_domain,
+    )
+    context_edges = _filter_context_edges(context_nodes, sub_edges)
+    context = assemble_context(context_nodes, context_edges)
+    retrieval_ms = (_time.perf_counter() - t0) * 1_000
+
+    # ── 3. Build memory citations (only include sufficiently relevant nodes) ──
+    all_seeds = set(graph_seed_ids) | set(vector_seed_ids)
+    # Filter out low-relevance vector-only seeds based on cosine score
+    min_citation_score = 0.40
+    high_confidence_seeds = set(graph_seed_ids)  # graph matches are always trustworthy
+    for nid in vector_seed_ids:
+        if vector_scores.get(nid, 0) >= min_citation_score:
+            high_confidence_seeds.add(nid)
+
+    # If no graph seeds and best vector score is weak, show no citations at all
+    best_vector_score = max(vector_scores.values()) if vector_scores else 0.0
+    if not has_graph and best_vector_score < min_citation_score:
+        high_confidence_seeds = set()  # skip all citations — nothing truly relevant
+
+    graph_seed_set = {nid.lower() for nid in graph_seed_ids}
+    citation_threshold = 1.4 if query_domain else 0.9
+    citation_nodes = []
+    for n in context_nodes:
+        if not _is_citable_context_node(n):
+            continue
+        support_score = _context_support_score(
+            query_tokens=query_tokens,
+            node=n,
+            graph_seed_set=graph_seed_set,
+            vector_scores=vector_scores,
+            query_domain=query_domain,
+        )
+        if broad_query:
+            if support_score >= 0.2:
+                citation_nodes.append(n)
+        elif n["node_id"] in high_confidence_seeds and support_score >= citation_threshold:
+            citation_nodes.append(n)
+
+    memory_citations = [
+        {"node_id": n["node_id"],
+         "title":   n.get("display") or n["node_id"],
+         "snippet": n.get("snippet", "")}
+        for n in citation_nodes
+    ][:6]
+
+    entities_found = list(all_seeds)
+
+    # Determine source label
+    if has_graph and has_vector:
+        source = "hybrid"
+    elif has_vector:
+        source = "vector"
+    elif has_graph:
+        source = "graph"
+    else:
+        source = "broad"
+
+    logger.info(
+        "Hybrid retrieve: user=%s graph_seeds=%d vector_seeds=%d "
+        "merged_nodes=%d time=%.2fms source=%s",
+        user_id, len(graph_seed_ids), len(vector_seed_ids),
+        len(context_nodes), retrieval_ms, source,
+    )
+
+    return {
+        "context":             context,
+        "retrieval_time_ms":   round(retrieval_ms, 3),
+        "memory_citations":    memory_citations,
+        "broad_query":         broad_query,
+        "entities_found":      entities_found,
+        "total_facts_scanned": len(sub_nodes),
+        "facts_selected":      len(context_nodes),
+        "source":              source,
+    }
 
 
 # ── FastAPI Application ─────────────────────────────────────────
@@ -219,14 +563,18 @@ async def signup(request: SignupRequest):
         "hashed_password": hashed,
     }
 
-    # Create root User node in Neo4j
+    # Create root User node in Neo4j (with credentials for persistence)
     try:
         db = get_db()
         now = datetime.now(timezone.utc).isoformat()
         db.execute_write(
             "MERGE (u:User {user_id: $uid}) "
-            "ON CREATE SET u.name = $name, u.created_at = $now",
-            {"uid": user_id, "name": request.name, "now": now},
+            "ON CREATE SET u.name = $name, u.created_at = $now, "
+            "             u.email = $email, u.hashed_password = $hashed "
+            "ON MATCH SET  u.name = $name, u.email = $email, "
+            "             u.hashed_password = $hashed",
+            {"uid": user_id, "name": request.name, "now": now,
+             "email": email_key, "hashed": hashed},
         )
     except Exception as e:
         logger.warning("Could not create User node in Neo4j (non-fatal): %s", e)
@@ -438,59 +786,99 @@ async def chat(
     request: ChatRequest,
     user_id: str = Depends(get_current_user),
 ):
-    """Chat with memory — retrieve, answer, then auto-ingest."""
+    """Chat with memory — hybrid retrieve, answer, then auto-ingest."""
     # Allow user_id override from request body (frontend sends it there)
     effective_user_id = request.user_id or user_id
     try:
-        # 1. Retrieve context from Neo4j (user-scoped)
-        retrieval = await retrieve_from_graph(effective_user_id, request.query)
+        # ── Lazy-init: load session into RAM if not already warm ──
+        if effective_user_id not in _USER_GRAPHS:
+            db = get_db()
+            _driver = db._driver
+            if _driver:
+                try:
+                    await init_user_session(effective_user_id, _driver)
+                    logger.info("Lazy session init for /chat user=%s", effective_user_id)
+                except Exception as init_exc:
+                    logger.warning("Session init failed (non-fatal): %s", init_exc)
 
-        # 2. Generate answer
-        answer = await generate_answer(request.query, retrieval["context"])
-
-        # 3. Auto-ingest in background (non-blocking)
-        async def _bg_ingest():
-            try:
-                await ingest_to_graph(effective_user_id, request.query)
-                logger.info("Auto-ingested for user=%s", effective_user_id)
-            except Exception as ingest_exc:
-                logger.warning("Auto-ingest failed (non-fatal): %s", ingest_exc)
-        asyncio.create_task(_bg_ingest())
-
-        # 4. Build memory citations from retrieved entities + history
-        entity_snippets = retrieval.get("entity_snippets", {})
-        history_citations = retrieval.get("history_citations", [])
-        broad_query = retrieval.get("broad_query", False)
-
-        memory_citations = [
-            MemoryCitation(
-                node_id=entity,
-                title=entity,
-                snippet=entity_snippets.get(entity, ""),
-            )
-            for entity in retrieval["entities_found"][:6]
-        ]
-        # For broad queries (e.g. "tell me about myself") entities may be ranked by
-        # recency only — also surface history citations so the badge isn't empty.
-        if not memory_citations and history_citations:
+        # ── Retrieve context ──
+        if effective_user_id in _USER_GRAPHS:
+            # Hybrid retrieval (in-memory CQRS + vector search)
+            retrieval = _hybrid_retrieve(effective_user_id, request.query)
+            context = retrieval["context"]
             memory_citations = [
                 MemoryCitation(
-                    node_id=h["node_id"],
-                    title=h["title"],
-                    snippet=h["snippet"],
-                )
-                for h in history_citations[:4]
+                    node_id=c["node_id"], title=c["title"], snippet=c["snippet"]
+                ) for c in retrieval["memory_citations"]
             ]
+            retrieval_time_ms = retrieval["retrieval_time_ms"]
+            entities_found = retrieval["entities_found"]
+            broad_query = retrieval["broad_query"]
+            total_facts_scanned = retrieval["total_facts_scanned"]
+            facts_selected = retrieval["facts_selected"]
+        else:
+            # Fallback: standard Neo4j retrieval (session init failed)
+            retrieval = await retrieve_from_graph(effective_user_id, request.query)
+            entity_snippets = retrieval.get("entity_snippets", {})
+            history_citations = retrieval.get("history_citations", [])
+            context = retrieval["context"]
+            retrieval_time_ms = retrieval["retrieval_time_ms"]
+            entities_found = retrieval["entities_found"]
+            broad_query = retrieval.get("broad_query", False)
+            total_facts_scanned = retrieval.get("total_facts_scanned", 0)
+            facts_selected = retrieval.get("facts_selected", 0)
+
+            memory_citations = [
+                MemoryCitation(
+                    node_id=entity, title=entity,
+                    snippet=entity_snippets.get(entity, ""),
+                ) for entity in entities_found[:6]
+            ]
+            if not memory_citations and history_citations:
+                memory_citations = [
+                    MemoryCitation(
+                        node_id=h["node_id"], title=h["title"], snippet=h["snippet"],
+                    ) for h in history_citations[:4]
+                ]
+
+        # ── Generate answer ──
+        answer = await generate_answer(request.query, context)
+        memory_citations = [
+            MemoryCitation(**c)
+            for c in _filter_citations_for_answer(
+                answer,
+                [c.model_dump() for c in memory_citations],
+                broad_query=broad_query,
+            )
+        ]
+
+        # ── Background: extract knowledge + sync graph (with embeddings) ──
+        db = get_db()
+        _driver = db._driver
+        if _driver and effective_user_id in _USER_GRAPHS:
+            from backend.llm_service import _chat as _llm_chat
+            async def _llm_fn(sys_p: str, usr_p: str) -> str:
+                return await asyncio.to_thread(_llm_chat, sys_p, usr_p)
+            asyncio.create_task(
+                extract_and_sync_graph(effective_user_id, request.query, _driver, _llm_fn)
+            )
+        else:
+            # Fallback: old ingest path (no embeddings)
+            async def _bg_ingest():
+                try:
+                    await ingest_to_graph(effective_user_id, request.query)
+                except Exception as ingest_exc:
+                    logger.warning("Auto-ingest failed (non-fatal): %s", ingest_exc)
+            asyncio.create_task(_bg_ingest())
 
         return ChatResponse(
             answer=answer,
-            response=answer,               # frontend-compatible alias
-            retrieval_time_ms=retrieval["retrieval_time_ms"],
-            context_used=retrieval["context"],
-            entities_found=retrieval["entities_found"],
-            total_facts_scanned=retrieval.get("total_facts_scanned", 0),
-            facts_selected=retrieval.get("facts_selected", 0),
-            perf=retrieval.get("perf"),
+            response=answer,
+            retrieval_time_ms=retrieval_time_ms,
+            context_used=context,
+            entities_found=entities_found,
+            total_facts_scanned=total_facts_scanned,
+            facts_selected=facts_selected,
             memory_citations=memory_citations,
             broad_query=broad_query,
         )
@@ -531,47 +919,22 @@ async def chat_stream(
     effective_user_id = request.user_id or user_id
     driver = getattr(req.app.state, "neo4j_driver", None)
 
-    # ── Read path: choose in-memory (fast) vs Neo4j (fallback) ──────────────
+    # ── Lazy-init: load session into RAM if not already warm ──────────────
+    if effective_user_id not in _USER_GRAPHS and driver:
+        try:
+            await init_user_session(effective_user_id, driver)
+            logger.info("Lazy session init for /chat/stream user=%s", effective_user_id)
+        except Exception as init_exc:
+            logger.warning("Session init failed (non-fatal): %s", init_exc)
+
+    # ── Read path: hybrid in-memory (preferred) vs Neo4j (fallback) ────────
     if effective_user_id in _USER_GRAPHS:
-        # ── FAST PATH: all RAM, zero DB ──────────────────────────────────────
-        import time as _time
-        t0 = _time.perf_counter()
-
-        seed_ids  = scan_query(effective_user_id, request.query)
-        broad_query = len(seed_ids) == 0
-
-        sub_nodes, sub_edges = bfs_subgraph(
-            effective_user_id, seed_ids, max_hops=2, max_nodes=80
-        )
-        context = assemble_context(sub_nodes, sub_edges)
-        retrieval_ms = (_time.perf_counter() - t0) * 1_000
-
-        seed_set = set(seed_ids)
-        memory_citations = [
-            {"node_id": n["node_id"],
-             "title":   n.get("display") or n["node_id"],
-             "snippet": n.get("snippet", "")}
-            for n in sub_nodes if n["node_id"] in seed_set
-        ][:6]
-
-        entities_found = seed_ids
-        retrieval_meta = {
-            "retrieval_time_ms": round(retrieval_ms, 3),
-            "memory_citations":  memory_citations,
-            "broad_query":       broad_query,
-            "entities_found":    entities_found,
-            "total_facts_scanned": len(sub_nodes),
-            "facts_selected":    len(sub_nodes),
-            "source":            "ram",
-        }
-        logger.info(
-            "CQRS read: user=%s seeds=%d nodes=%d time=%.2fms",
-            effective_user_id, len(seed_ids), len(sub_nodes), retrieval_ms,
-        )
+        # ── FAST PATH: Hybrid retrieval (graph + vector, all RAM) ─────────
+        retrieval_meta = _hybrid_retrieve(effective_user_id, request.query)
+        context = retrieval_meta["context"]
 
         # Fire-and-forget: extract new knowledge + sync to Neo4j + update RAM
         if driver:
-            # Inline LLM function so worker can call it
             from backend.llm_service import _chat  # type: ignore[attr-defined]
             async def _llm_fn(sys_p: str, usr_p: str) -> str:
                 import asyncio as _aio
@@ -582,7 +945,7 @@ async def chat_stream(
             )
 
     else:
-        # ── FALLBACK PATH: standard Neo4j retrieval ──────────────────────────
+        # ── FALLBACK PATH: standard Neo4j retrieval (init failed) ─────────
         retrieval = await retrieve_from_graph(effective_user_id, request.query)
         entity_snippets   = retrieval.get("entity_snippets", {})
         history_citations = retrieval.get("history_citations", [])
@@ -618,13 +981,20 @@ async def chat_stream(
 
     # ── Stream LLM tokens ────────────────────────────────────────────────────
     def _sse_generator():
+        answer_parts: List[str] = []
         try:
             for chunk in generate_answer_stream(request.query, context):
+                answer_parts.append(chunk)
                 yield f"data: {_json.dumps({'token': chunk})}\n\n"
         except Exception as exc:
             yield f"data: {_json.dumps({'error': str(exc)})}\n\n"
         # Done sentinel — matches existing frontend parser exactly
-        yield f"data: {_json.dumps({'done': True, **retrieval_meta})}\n\n"
+        final_citations = _filter_citations_for_answer(
+            "".join(answer_parts),
+            retrieval_meta.get("memory_citations", []),
+            broad_query=retrieval_meta.get("broad_query", False),
+        )
+        yield f"data: {_json.dumps({'done': True, **retrieval_meta, 'memory_citations': final_citations})}\n\n"
 
     return StreamingResponse(
         _sse_generator(),
@@ -705,6 +1075,15 @@ async def memory_ingest(
         doc_id = f"doc_{uuid.uuid4().hex[:10]}"
         title = request.title.strip() or text[:50].rstrip(".") + "…"
 
+        # Refresh in-memory CQRS cache so /chat sees the new data
+        driver = getattr(app.state, "neo4j_driver", None) or getattr(get_db(), "_driver", None)
+        if driver:
+            try:
+                await init_user_session(effective_user_id, driver)
+                logger.info("Session refreshed after ingest for user=%s", effective_user_id)
+            except Exception as e:
+                logger.warning("Session refresh after ingest failed (non-fatal): %s", e)
+
         return IngestResponse(
             status="ok",
             entities_created=total_entities,
@@ -776,6 +1155,15 @@ async def upload_file(
             total_entities += result["entities_created"]
             total_facts += result["facts_created"]
 
+        # Refresh in-memory CQRS cache so /chat sees the new data
+        driver = getattr(app.state, "neo4j_driver", None) or getattr(get_db(), "_driver", None)
+        if driver:
+            try:
+                await init_user_session(user_id, driver)
+                logger.info("Session refreshed after upload for user=%s", user_id)
+            except Exception as e:
+                logger.warning("Session refresh after upload failed (non-fatal): %s", e)
+
         return {
             "status": "ok",
             "filename": filename,
@@ -823,18 +1211,25 @@ _NODE_TYPE_MAP = {
     "document": "document",
     "user": "entity",
     "category": "category",
-    "technology": "concept",
+    "technology": "entity",
     "person": "entity",
-    "skill": "concept",
-    "topic": "concept",
-    "concept": "concept",
+    "skill": "entity",
+    "topic": "entity",
+    "concept": "entity",
     "entity": "entity",
-    "goal": "concept",
+    "preference": "preference",
+    "goal": "goal",
+    "event": "event",
+    "message": "entity",
+    "document_chunk": "document",
     "resource": "document",
     "symptom": "entity",
     "medication": "entity",
     "expense": "entity",
     "destination": "entity",
+    # Legacy
+    "content": "entity",
+    "request": "entity",
 }
 
 
@@ -846,22 +1241,28 @@ def _graph_to_react_flow(
     Tier 0: User node at origin (0, 0)
     Tier 1: Category nodes in inner ring  (r = 300)
     Tier 2: Entity nodes clustered around their Category (r_cat + 220)
+    Tier 3: Fact nodes offset below their parent entity (hidden by default)
 
-    Facts are omitted from the canvas to keep it readable.
     Cross-entity RELATED_TO edges are included as dashed links.
     """
     # ── Build category → entity map from CONTAINS edges ────────
     cat_to_entities: Dict[str, List[str]] = {}
+    entity_to_facts: Dict[str, List[str]] = {}
     for edge in raw_edges:
         if edge.get("label") == "CONTAINS":
             cat_id = edge["source"]
             ent_id = edge["target"]
             cat_to_entities.setdefault(cat_id, []).append(ent_id)
+        elif edge.get("label") == "HAS_FACT":
+            ent_id = edge["source"]
+            fact_id = edge["target"]
+            entity_to_facts.setdefault(ent_id, []).append(fact_id)
 
     # ── Separate node tiers ──────────────────────────────────────
     user_nodes = [n for n in raw_nodes if n.get("group") == "User"]
     cat_nodes  = [n for n in raw_nodes if n.get("group") == "Category"]
-    # Exclude User, Category, Fact from entity tier
+    fact_nodes = [n for n in raw_nodes if n.get("group") == "Fact"]
+    # Entity tier: everything except User, Category, Fact
     entity_ids = {
         n["id"] for n in raw_nodes
         if n.get("group") not in ("User", "Category", "Fact")
@@ -900,46 +1301,60 @@ def _graph_to_react_flow(
                 round(cat_y + 220 * math.sin(ent_angle), 1),
             )
 
+    # Position fact nodes below their parent entities
+    for ent_id, fact_ids in entity_to_facts.items():
+        ent_x, ent_y = positions.get(ent_id, (0, 0))
+        for k, fact_id in enumerate(fact_ids):
+            positions[fact_id] = (
+                round(ent_x + (k - len(fact_ids) / 2) * 160, 1),
+                round(ent_y + 150, 1),
+            )
+
     # ── Build React Flow nodes ───────────────────────────────────
     rf_nodes: List[ReactFlowNode] = []
     rf_edges: List[ReactFlowEdge] = []
 
     for node in raw_nodes:
-        if node.get("group") == "Fact":
-            continue  # facts not rendered on canvas
-
         nid = node["id"]
-        group_raw = (node.get("group") or "concept").lower()
+        group_raw = (node.get("group") or "entity").lower()
+        is_hidden = bool(node.get("hidden_by_default", False))
+
         if group_raw == "user":
             node_type = "entity"
         elif group_raw == "category":
             node_type = "category"
         else:
-            node_type = _NODE_TYPE_MAP.get(group_raw, "concept")
+            node_type = _NODE_TYPE_MAP.get(group_raw, "entity")
 
         pos = positions.get(nid, (0, 0))
         fact_count = node.get("facts") or 0
+        snippet = (node.get("snippet") or "").strip()
+        # Build a meaningful description: use snippet when available, fall back to fact count
+        if snippet:
+            description = snippet[:80]
+        elif fact_count:
+            description = f"{fact_count} fact{'s' if fact_count != 1 else ''}"
+        else:
+            description = ""
         rf_nodes.append(ReactFlowNode(
             id=nid,
             type=node_type,
             data=ReactFlowNodeData(
                 label=node.get("label", nid),
-                description=f"{fact_count} fact{'s' if fact_count != 1 else ''}" if fact_count else "",
+                description=description,
                 nodeType=node_type,
                 docSource="",
+                hiddenByDefault=is_hidden,
             ),
             position=ReactFlowPosition(x=pos[0], y=pos[1]),
         ))
 
-    # ── Build React Flow edges (skip fact edges) ─────────────────
+    # ── Build React Flow edges ───────────────────────────────────
     seen_edge_ids: set = set()
     for i, edge in enumerate(raw_edges):
         src = edge.get("source", "")
         tgt = edge.get("target", "")
         if not src or not tgt:
-            continue
-        # Skip edges to/from Fact nodes
-        if src.startswith("fact_") or tgt.startswith("fact_"):
             continue
         edge_id = f"e_{src[:10]}_{tgt[:10]}_{i}"
         if edge_id in seen_edge_ids:
@@ -976,10 +1391,28 @@ async def memory_mindmap(
     """Return the user's graph in React Flow format."""
     try:
         graph = get_user_graph(user_id)
-        return _graph_to_react_flow(graph["nodes"], graph["edges"])
+        rf_graph = _graph_to_react_flow(graph["nodes"], graph["edges"])
+        return ReactFlowMindmapResponse(
+            nodes=rf_graph.nodes,
+            edges=rf_graph.edges,
+            version=get_user_memory_version(user_id),
+        )
     except Exception as exc:
         logger.exception("Memory mindmap failed")
         raise HTTPException(status_code=500, detail=f"Mindmap error: {exc}")
+
+
+@app.get(
+    "/memory/version",
+    tags=["Memory"],
+    summary="Get Memory Version",
+    description="Returns a lightweight monotonic version for the user's memory graph.",
+    responses={401: {"description": "Not authenticated"}},
+)
+async def memory_version(
+    user_id: str = Depends(get_current_user),
+):
+    return {"user_id": user_id, "version": get_user_memory_version(user_id)}
 
 
 # ── User Profile (authenticated) ──────────────────────────────

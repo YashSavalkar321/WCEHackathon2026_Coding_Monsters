@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from backend.database import get_db
 from backend.llm_service import extract_knowledge
+from backend.memory_store import touch_user_memory_version
 
 logger = logging.getLogger("graphmind.memory")
 
@@ -282,7 +283,8 @@ async def ingest_to_graph(user_id: str, text: str) -> Dict[str, Any]:
             "  ON CREATE SET e.type = ent.type, e.category = ent.category, "
             "               e.memory_id = ent.mid, e.created_at = ent.now, "
             "               e.last_accessed = ent.now "
-            "  ON MATCH SET e.last_accessed = ent.now, e.category = ent.category "
+            "  ON MATCH SET e.last_accessed = ent.now, e.category = ent.category, "
+            "              e.type = ent.type "
             "MERGE (cat)-[:CONTAINS]->(e)",
             {"uid": user_id, "entities": entity_params},
         )
@@ -306,10 +308,10 @@ async def ingest_to_graph(user_id: str, text: str) -> Dict[str, Any]:
         db.execute_write(
             "UNWIND $facts AS f "
             "MERGE (e:Entity {name: f.ename, user_id: $uid}) "
-            "MERGE (fct:Fact {content: f.content, user_id: $uid}) "
+            "MERGE (fct:Fact {name: f.content, user_id: $uid}) "
             "ON CREATE SET fct.confidence = f.conf, fct.last_accessed = f.now, "
             "             fct.memory_id = f.mid, fct.created_at = f.now, "
-            "             fct.decay_score = f.conf "
+            "             fct.decay_score = f.conf, fct.snippet = f.content "
             "ON MATCH SET fct.last_accessed = f.now, "
             "            fct.confidence = CASE WHEN fct.confidence < f.conf "
             "                                 THEN f.conf ELSE fct.confidence END "
@@ -349,6 +351,7 @@ async def ingest_to_graph(user_id: str, text: str) -> Dict[str, Any]:
 
     # Invalidate cache for this user
     invalidate_cache(user_id)
+    touch_user_memory_version(user_id)
 
     logger.info(
         "Ingested for user=%s: %d entities, %d facts, %d rels  [batched]",
@@ -660,16 +663,14 @@ def get_user_profile(user_id: str) -> Dict[str, Any]:
 # ── Mindmap Data (user-scoped) ─────────────────────────────────
 
 def get_user_graph(user_id: str) -> Dict[str, Any]:
-    """Fetch the full hierarchical subgraph: User → Categories → Entities.
+    """Fetch the full hierarchical subgraph: User → Categories → Entities + Facts.
 
     Structure returned:
       User node (center)
         ├─ Category node (Health, Finance, Learning, Work, Travel, Personal, General)
         │     └─ Entity nodes  →  [RELATED_TO]  → other Entity nodes
+        │           └─ Fact nodes (hidden_by_default)
         ...
-
-    Facts are excluded from the graph payload to keep the canvas clean;
-    they are surfaced only through chat retrieval context.
     """
     db = get_db()
 
@@ -678,8 +679,12 @@ def get_user_graph(user_id: str) -> Dict[str, Any]:
             "MATCH (u:User {user_id: $uid})-[:HAS_CATEGORY]->"
             "(cat:Category {user_id: $uid})-[:CONTAINS]->(e:Entity {user_id: $uid}) "
             "OPTIONAL MATCH (e)-[:HAS_FACT]->(f:Fact {user_id: $uid}) "
-            "RETURN cat.name AS category, e.name AS entity, e.type AS type, "
-            "       count(f) AS fact_count, e.last_accessed AS accessed",
+            "WITH cat, e, count(f) AS fact_count, "
+            "     collect(COALESCE(f.snippet, f.content, f.name, '')) AS fact_snippets "
+            "RETURN cat.name AS category, e.name AS entity, "
+            "       COALESCE(e.type, 'Entity') AS etype, "
+            "       fact_count, e.last_accessed AS accessed, "
+            "       COALESCE(e.snippet, head([s IN fact_snippets WHERE s <> '']), '') AS snippet",
             {"uid": user_id},
         )
         rel_records = db.execute_query(
@@ -687,9 +692,18 @@ def get_user_graph(user_id: str) -> Dict[str, Any]:
             "RETURN s.name AS source, t.name AS target, r.type AS relation",
             {"uid": user_id},
         )
-        return entity_records, rel_records
+        # Fetch fact nodes linked to entities
+        fact_records = db.execute_query(
+            "MATCH (e:Entity {user_id: $uid})-[:HAS_FACT]->(f:Fact {user_id: $uid}) "
+            "RETURN e.name AS entity, f.name AS fact_id, "
+            "       COALESCE(f.snippet, f.name) AS snippet",
+            {"uid": user_id},
+        )
+        return entity_records, rel_records, fact_records
 
-    entity_records, rel_records = _get_cached_or_fetch(user_id, "graph_cat", _fetch_graph)
+    entity_records, rel_records, fact_records = _get_cached_or_fetch(
+        user_id, "graph_cat", _fetch_graph
+    )
 
     nodes = [{"id": user_id, "label": "Me", "group": "User", "facts": 0}]
     edges = []
@@ -701,7 +715,7 @@ def get_user_graph(user_id: str) -> Dict[str, Any]:
         entity = str(rec.get("entity") or "").strip()
         if not entity:
             continue
-        etype = str(rec.get("type") or "Entity")
+        etype = str(rec.get("etype") or "Entity")
         fact_count = rec.get("fact_count") or 0
 
         # ── Category node ───────────────────────────────────────────
@@ -719,6 +733,7 @@ def get_user_graph(user_id: str) -> Dict[str, Any]:
             nodes.append({
                 "id": entity, "label": entity,
                 "group": etype, "facts": fact_count,
+                "snippet": str(rec.get("snippet") or "").strip(),
             })
             seen_nodes.add(entity)
         edges.append({"source": cat_id, "target": entity, "label": "CONTAINS"})
@@ -730,5 +745,22 @@ def get_user_graph(user_id: str) -> Dict[str, Any]:
         relation = str(rec.get("relation") or "RELATED_TO")
         if source and target:
             edges.append({"source": source, "target": target, "label": relation})
+
+    # ── Fact nodes (hidden by default) ───────────────────────────────
+    for rec in fact_records:
+        entity = str(rec.get("entity") or "").strip()
+        fact_id = str(rec.get("fact_id") or "").strip()
+        snippet = str(rec.get("snippet") or fact_id).strip()
+        if not fact_id:
+            continue
+        if fact_id not in seen_nodes:
+            nodes.append({
+                "id": fact_id, "label": snippet[:60],
+                "group": "Fact", "facts": 0,
+                "hidden_by_default": True,
+            })
+            seen_nodes.add(fact_id)
+        if entity and fact_id:
+            edges.append({"source": entity, "target": fact_id, "label": "HAS_FACT"})
 
     return {"nodes": nodes, "edges": edges}
